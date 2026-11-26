@@ -416,7 +416,11 @@ ifneq ($(HAS_GLSLANG),1)
   HEADERINFO_DEPS += glslang
 else
   $(info Using system glslang)
-  LIBS += -lglslang -lMachineIndependent -lOSDependent -lSPIRV -lGenericCodeGen -lglslang-default-resource-limits
+  # Newer glslang releases (e.g. Homebrew's) merged MachineIndependent, OSDependent,
+  # GenericCodeGen and SPIRV into libglslang, so only link the libraries that exist.
+  GLSLANG_SYS_LIBDIR := $(abspath $(dir $(GLSLANG_SYS_HEADER))../../../lib)
+  GLSLANG_SYS_LIBS := $(foreach lib,glslang MachineIndependent OSDependent SPIRV GenericCodeGen glslang-default-resource-limits,$(if $(wildcard $(GLSLANG_SYS_LIBDIR)/lib$(lib).* /usr/lib/*/lib$(lib).*),-l$(lib)))
+  LIBS += $(if $(GLSLANG_SYS_LIBS),$(GLSLANG_SYS_LIBS),-lglslang -lMachineIndependent -lOSDependent -lSPIRV -lGenericCodeGen -lglslang-default-resource-limits)
 endif
 
 
