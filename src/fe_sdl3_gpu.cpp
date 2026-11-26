@@ -47,6 +47,14 @@
 #include <mutex>
 #include <thread>
 
+#if defined( SDL_PLATFORM_MACOS ) && defined( __aarch64__ )
+#include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#include <climits>
+#include <cstdlib>
+#include <unistd.h>
+#endif
+
 namespace
 {
 	const int FE_MAX_CUSTOM_SHADER_UNIFORMS = 32;
@@ -2770,6 +2778,84 @@ namespace
 #endif
 	}
 
+#if defined( SDL_PLATFORM_MACOS ) && defined( __aarch64__ )
+	// Vulkan driver choice on Apple Silicon.
+	//
+	// KosmicKrisp (LunarG's conformant Vulkan driver, part of Mesa) needs Metal 4, so
+	// macOS 26 or later. If the app bundle ships it, SDL is pointed at the bundled
+	// Vulkan loader and the loader only sees KosmicKrisp. Otherwise nothing changes:
+	// SDL loads the bundled MoltenVK from Contents/Frameworks directly, as before.
+	// Intel builds never compile this and always use MoltenVK.
+	//
+	// AM_VULKAN_DRIVER=moltenvk forces MoltenVK. SDL_VULKAN_LIBRARY, VK_DRIVER_FILES
+	// or VK_ICD_FILENAMES set by the user are respected and also skip the switch.
+	int macos_major_version()
+	{
+		char version[32] = {};
+		size_t size = sizeof( version ) - 1;
+		if ( sysctlbyname( "kern.osproductversion", version, &size, nullptr, 0 ) != 0 )
+			return 0;
+		return std::atoi( version );
+	}
+
+	std::string macos_bundle_contents_path()
+	{
+		char path[PATH_MAX];
+		uint32_t size = sizeof( path );
+		if ( _NSGetExecutablePath( path, &size ) != 0 )
+			return "";
+
+		char resolved[PATH_MAX];
+		if ( !realpath( path, resolved ) )
+			return "";
+
+		// .../Contents/MacOS/attractplus -> .../Contents
+		std::string contents( resolved );
+		for ( int i = 0; i < 2; i++ )
+		{
+			const size_t slash = contents.rfind( '/' );
+			if ( slash == std::string::npos )
+				return "";
+			contents.erase( slash );
+		}
+		return contents;
+	}
+
+	bool macos_select_kosmickrisp()
+	{
+		const char *forced = std::getenv( "AM_VULKAN_DRIVER" );
+		if ( forced && SDL_strcasecmp( forced, "moltenvk" ) == 0 )
+			return false;
+
+		if ( std::getenv( "SDL_VULKAN_LIBRARY" ) || std::getenv( "VK_DRIVER_FILES" ) || std::getenv( "VK_ICD_FILENAMES" ) )
+			return false;
+
+		const int os_major = macos_major_version();
+		if ( os_major < 26 )
+			return false;
+
+		const std::string contents = macos_bundle_contents_path();
+		if ( contents.empty() )
+			return false;
+
+		const std::string loader = contents + "/Frameworks/libvulkan.1.dylib";
+		const std::string icd = contents + "/Resources/vulkan/icd.d/kosmickrisp_icd.json";
+		if ( access( loader.c_str(), R_OK ) != 0 || access( icd.c_str(), R_OK ) != 0 )
+			return false;
+
+		setenv( "VK_DRIVER_FILES", icd.c_str(), 1 );
+		SDL_SetHint( SDL_HINT_VULKAN_LIBRARY, loader.c_str() );
+		FeLog() << "SDL: macOS " << os_major << " on Apple Silicon, trying KosmicKrisp" << std::endl;
+		return true;
+	}
+
+	void macos_undo_kosmickrisp()
+	{
+		unsetenv( "VK_DRIVER_FILES" );
+		SDL_ResetHint( SDL_HINT_VULKAN_LIBRARY );
+	}
+#endif
+
 
 }
 
@@ -3055,7 +3141,18 @@ bool FeSdl3GpuContext::initialize( bool debug_mode, const char *driver_name )
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN
 	SDL_SetBooleanProperty( properties, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_PRESENT_WAIT_BOOLEAN, true );
 #endif
+#if defined( SDL_PLATFORM_MACOS ) && defined( __aarch64__ )
+	const bool kosmickrisp = preferred_driver && SDL_strcmp( preferred_driver, "vulkan" ) == 0 && macos_select_kosmickrisp();
+#endif
 	m_device = SDL_CreateGPUDeviceWithProperties( properties );
+#if defined( SDL_PLATFORM_MACOS ) && defined( __aarch64__ )
+	if ( !m_device && kosmickrisp )
+	{
+		FeLog() << "SDL: initialize: KosmicKrisp failed, falling back to MoltenVK" << std::endl;
+		macos_undo_kosmickrisp();
+		m_device = SDL_CreateGPUDeviceWithProperties( properties );
+	}
+#endif
 	if ( !m_device && preferred_driver )
 	{
 		const std::string message = std::string( "initialize: preferred GPU driver failed: " ) + preferred_driver;

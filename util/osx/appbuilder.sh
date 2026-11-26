@@ -196,6 +196,60 @@ else
 	echo "WARNING: libMoltenVK.dylib not found (brew install molten-vk) - the app will not be able to render"
 fi
 
+echo STEP 6c - BUNDLE KOSMICKRISP ON APPLE SILICON
+
+# KosmicKrisp is LunarG's conformant Vulkan driver for Apple Silicon (macOS 26+, Metal 4).
+# It is used through the Vulkan loader, so both go into Contents/Frameworks and the driver
+# manifest into Contents/Resources/vulkan/icd.d. At startup the app picks KosmicKrisp on
+# macOS 26+ and falls back to MoltenVK otherwise (see fe_sdl3_gpu.cpp).
+# Sources: brew install vulkan-loader mesa (Homebrew's Mesa includes KosmicKrisp on macOS 26+).
+if [[ "$(lipo -archs "$attractname" 2>/dev/null)" == *arm64* ]]; then
+	vkloader="$(brew --prefix vulkan-loader 2>/dev/null)/lib/libvulkan.1.dylib"
+	kkdriver="$(brew --prefix mesa 2>/dev/null)/lib/libvulkan_kosmickrisp.dylib"
+	kkicd=$(ls "$(brew --prefix mesa 2>/dev/null)"/share/vulkan/icd.d/*kosmickrisp*.json 2>/dev/null | head -n 1)
+
+	if [[ -f "$vkloader" && -f "$kkdriver" && -n "$kkicd" ]]; then
+		mkdir -p "$bundlecontent"/Frameworks "$bundlecontent"/Resources/vulkan/icd.d
+		cp -L "$vkloader" "$bundlecontent"/Frameworks/libvulkan.1.dylib
+		cp -L "$kkdriver" "$bundlecontent"/Frameworks/libvulkan_kosmickrisp.dylib
+		chmod u+w "$bundlecontent"/Frameworks/libvulkan.1.dylib "$bundlecontent"/Frameworks/libvulkan_kosmickrisp.dylib
+		install_name_tool -id @executable_path/../Frameworks/libvulkan.1.dylib "$bundlecontent"/Frameworks/libvulkan.1.dylib
+		install_name_tool -id @executable_path/../Frameworks/libvulkan_kosmickrisp.dylib "$bundlecontent"/Frameworks/libvulkan_kosmickrisp.dylib
+
+		# Copy Homebrew libraries the driver depends on into libs/ and point it there
+		for vkfile in "$bundlecontent"/Frameworks/libvulkan.1.dylib "$bundlecontent"/Frameworks/libvulkan_kosmickrisp.dylib; do
+			RESOLVED=()
+			VISITED=()
+			resolve_links "$vkfile"
+			for dep in "${RESOLVED[@]}"; do
+				dep_name=$(basename "$dep")
+				if [[ ! -f "$bundlelibs/$dep_name" ]]; then
+					cp -L "$dep" "$bundlelibs/$dep_name"
+					chmod u+w "$bundlelibs/$dep_name"
+					install_name_tool -id @loader_path/../libs/$dep_name "$bundlelibs/$dep_name" 2>/dev/null
+					for sub in $(otool -L "$bundlelibs/$dep_name" | tail -n +2 | grep '/opt/homebrew\|/usr/local\|@rpath' | awk '{print $1}'); do
+						install_name_tool -change "$sub" @loader_path/../libs/$(basename "$sub") "$bundlelibs/$dep_name" 2>/dev/null
+					done
+				fi
+			done
+			for sub in $(otool -L "$vkfile" | tail -n +2 | grep '/opt/homebrew\|/usr/local\|@rpath' | awk '{print $1}'); do
+				install_name_tool -change "$sub" @loader_path/../libs/$(basename "$sub") "$vkfile" 2>/dev/null
+			done
+		done
+
+		# Driver manifest, with library_path relative to the manifest itself
+		sed -E 's#"library_path"[[:space:]]*:[[:space:]]*"[^"]*"#"library_path": "../../../Frameworks/libvulkan_kosmickrisp.dylib"#' \
+			"$kkicd" > "$bundlecontent"/Resources/vulkan/icd.d/kosmickrisp_icd.json
+		echo "Bundled $vkloader, $kkdriver and $kkicd"
+
+		if otool -L "$bundlecontent"/Frameworks/*.dylib | grep -E '/opt/homebrew|/usr/local/(opt|Cellar)'; then
+			echo "WARNING: Vulkan libraries still reference the Homebrew paths listed above"
+		fi
+	else
+		echo "NOTE: KosmicKrisp not bundled (needs: brew install vulkan-loader mesa, on macOS 26+) - the app will use MoltenVK"
+	fi
+fi
+
 echo STEP 7 - RENAME ARTIFACT TO v${SHORTVERSION}
 
 newappname="$buildpath/Attract-Mode Plus v${SHORTVERSION}.app"
@@ -210,7 +264,9 @@ then
 	for str in ${libsarray[@]}; do
 		codesign --force -s - "$newappname/Contents/libs/$str"
 	done
-	[[ -f "$newappname/Contents/Frameworks/libMoltenVK.dylib" ]] && codesign --force -s - "$newappname/Contents/Frameworks/libMoltenVK.dylib"
+	for fw in "$newappname"/Contents/Frameworks/*.dylib; do
+		[[ -f "$fw" ]] && codesign --force -s - "$fw"
+	done
 	codesign --force -s - "$newappname/Contents/MacOS/attractplus"
 	codesign --force -s - "$newappname"
 fi
